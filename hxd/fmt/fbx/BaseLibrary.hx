@@ -38,6 +38,7 @@ private class AnimCurve {
 }
 
 class DefaultMatrixes {
+	public static inline var ROOT_AXIS_ROTATION = Math.PI / 2;
 	public var trans : Null<Point>;
 	public var scale : Null<Point>;
 	public var rotate : Null<Point>;
@@ -46,6 +47,7 @@ class DefaultMatrixes {
 
 	public var transPos : h3d.Matrix;
 	public var isSkinRoot : Bool = false;
+	public var hasRootAxisConversion : Bool = false;
 
 	public function new() {
 	}
@@ -69,6 +71,7 @@ class DefaultMatrixes {
 		if( rotate != null ) m.rotate(rotate.x, rotate.y, rotate.z);
 		if( preRot != null ) m.rotate(preRot.x, preRot.y, preRot.z);
 		if( trans != null ) m.translate(trans.x, trans.y, trans.z);
+		if( hasRootAxisConversion ) m.rotate(0, ROOT_AXIS_ROTATION, 0);
 		if( leftHand ) rightHandToLeft(m);
 		return m;
 	}
@@ -78,6 +81,7 @@ class DefaultMatrixes {
 		m.identity();
 		if( rotate != null ) m.rotate(rotate.x, rotate.y, rotate.z);
 		if( preRot != null ) m.rotate(preRot.x, preRot.y, preRot.z);
+		if( hasRootAxisConversion ) m.rotate(0, ROOT_AXIS_ROTATION, 0);
 		if( leftHand ) rightHandToLeft(m);
 		var q = new h3d.Quat();
 		q.initRotateMatrix(m);
@@ -94,6 +98,8 @@ class BaseLibrary {
 	var namedConnect : Map<Int,Map<String,Int>>;
 	var invConnect : Map<Int,Array<Int>>;
 	var leftHand : Bool;
+	/** Preserve FBX right-handed coordinates instead of reflecting X. **/
+	public var rightHanded = false;
 	var defaultModelMatrixes : Map<Int,DefaultMatrixes>;
 	var uvAnims : Map<String, Array<{ t : Float, u : Float, v : Float }>>;
 	var animationEvents : Array<{ frame : Int, data : String }>;
@@ -206,8 +212,8 @@ class BaseLibrary {
 				legacyUpdateModelScale();
 		}
 		else {
-			// Update model data based on axis specified in FBX header
-			updateModelAxis();
+			if( !rightHanded )
+				updateModelAxis();
 
 			// Update model data based on scale specified in FBX header
 			if (normalizeScaleOrient)
@@ -1013,6 +1019,8 @@ class BaseLibrary {
 		if( root != null ) {
 			var l = new BaseLibrary(fileName);
 			l.normalizeScaleOrient = normalizeScaleOrient;
+			l.rightHanded = rightHanded;
+			l.legacyScaleAxisConversion = legacyScaleAxisConversion;
 			l.load(root);
 			if( leftHand ) l.leftHandConvert();
 			l.defaultModelMatrixes = defaultModelMatrixes;
@@ -1363,6 +1371,10 @@ class BaseLibrary {
 						q2.initRotation(def.preRot.x, def.preRot.y, def.preRot.z);
 						q.multiply(q2,q);
 					}
+					if( def.hasRootAxisConversion ) {
+						q2.initRotation(0, DefaultMatrixes.ROOT_AXIS_ROTATION, 0);
+						q.multiply(q2,q);
+					}
 
 					f.qx = q.x;
 					f.qy = q.y;
@@ -1389,10 +1401,14 @@ class BaseLibrary {
 						f.tx = -f.tx;
 						f.qy = -f.qy;
 						f.qz = -f.qz;
+					} else if( c.def.hasRootAxisConversion ) {
+						var x = f.tx;
+						f.tx = f.tz;
+						f.tz = -x;
 					}
 
-					// Only for the armature object's track, not individual bones.
-					if (c.def.isSkinRoot) {
+					// Armatures without the right-handed root conversion still need the facing correction.
+					if (def.isSkinRoot && !def.hasRootAxisConversion) {
 						q.set(f.qx, f.qy, f.qz, f.qw);
 
 						var rotation = new h3d.Matrix();
@@ -1435,7 +1451,7 @@ class BaseLibrary {
 			}
 			if( frames != null ) {
 				var hasTrans = c.t != null;
-				var hasRot = c.r != null || def.rotate != null || def.preRot != null;
+				var hasRot = c.r != null || def.rotate != null || def.preRot != null || def.hasRootAxisConversion;
 				var hasScale = c.s != null || def.scale != null;
 				// force position for objects unless it's default to skin
 				if( !hasTrans && def.transPos == null )
@@ -1691,6 +1707,7 @@ class BaseLibrary {
 		if( d != null )
 			return d;
 		d = new DefaultMatrixes();
+		d.hasRootAxisConversion = rightHanded && !legacyScaleAxisConversion && isRootModel(model);
 		var F = Math.PI / 180;
 		for( p in model.getAll("Properties70.P") )
 			switch( p.props[0].toString() ) {

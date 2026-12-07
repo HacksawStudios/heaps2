@@ -119,7 +119,7 @@ class ConvertFBX2HMD extends Convert {
 
 	public function new() {
 		super("fbx", "hmd");
-		version = 2;
+		version = 5;
 	}
 
 	override function cleanup() {

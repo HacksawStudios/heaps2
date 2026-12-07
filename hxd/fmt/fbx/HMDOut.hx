@@ -29,8 +29,6 @@ enum abstract ShapeColliderType(String) to String {
 }
 
 class HMDOut extends BaseLibrary {
-	/** Preserve FBX right-handed coordinates instead of reflecting X. **/
-	public var rightHanded = false;
 	var d : Data;
 	var dataOut : haxe.io.BytesOutput;
 	var filePath : String;
@@ -1192,9 +1190,17 @@ class HMDOut extends BaseLibrary {
 			model.follow = o.parent != null && o.parent.isJoint ? o.parent.model.getName() : null;
 			var m = ref.model == null ? new hxd.fmt.fbx.BaseLibrary.DefaultMatrixes() : getDefaultMatrixes(ref.model);
 			var p = new Position();
-			p.x = m.trans == null ? 0 : -m.trans.x;
+			p.x = m.trans == null ? 0 : m.trans.x;
 			p.y = m.trans == null ? 0 : m.trans.y;
 			p.z = m.trans == null ? 0 : m.trans.z;
+			if( leftHand ) {
+				p.x = -p.x;
+			} else if( m.hasRootAxisConversion ) {
+				// Rotate the root position into the same basis as its orientation.
+				var x = p.x;
+				p.x = p.z;
+				p.z = -x;
+			}
 			p.sx = m.scale == null ? 1 : m.scale.x;
 			p.sy = m.scale == null ? 1 : m.scale.y;
 			p.sz = m.scale == null ? 1 : m.scale.z;
@@ -1216,10 +1222,10 @@ class HMDOut extends BaseLibrary {
 				model.props.push(CameraFOVY(fovY));
 			}
 
-			var q = m.toQuaternion(true);
+			var q = m.toQuaternion(leftHand);
 
-			// Fix for import rotation on Wrench
-			if (o.skin != null) {
+			// Match the armature facing correction used for animation tracks.
+			if (o.skin != null && !m.hasRootAxisConversion) {
 				var rotation = new h3d.Matrix();
 				q.toMatrix(rotation);
 				rotation.rotate(0, Math.PI, 0);
