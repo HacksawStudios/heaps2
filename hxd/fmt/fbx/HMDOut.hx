@@ -1334,7 +1334,8 @@ class HMDOut extends BaseLibrary {
 				for( c in o.skin.childs )
 					if( c.isJoint )
 						rootJoints.push(c.joint);
-				skin = createSkin(hskins, tmpGeom, rootJoints);
+				var meshToArmatureBind = getMeshToArmatureBind(o.model, o.skin.model);
+				skin = createSkin(hskins, tmpGeom, rootJoints, meshToArmatureBind);
 				if( skin.boundJoints.length > maxBonesPerSkin ) {
 					var g = new hxd.fmt.fbx.Geometry(this, g);
 					var idx = g.getIndexes();

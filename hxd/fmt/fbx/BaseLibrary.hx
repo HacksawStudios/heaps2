@@ -103,7 +103,6 @@ class BaseLibrary {
 	var defaultModelMatrixes : Map<Int,DefaultMatrixes>;
 	var uvAnims : Map<String, Array<{ t : Float, u : Float, v : Float }>>;
 	var animationEvents : Array<{ frame : Int, data : String }>;
-	var isMaya : Bool;
 
 	public var fileName : String;
 
@@ -181,12 +180,6 @@ class BaseLibrary {
 		version = root.get("FBXHeaderExtension.FBXVersion").props[0].toInt() / 1000;
 		if( Std.int(version) != 7 )
 			throw "FBX Version 7.x required : use FBX 2010 export";
-
-		for( p in root.getAll("FBXHeaderExtension.SceneInfo.Properties70.P") )
-			if( p.props[0].toString() == "Original|ApplicationName" ) {
-				isMaya = p.props[4].toString().toLowerCase().indexOf("maya") >= 0;
-				break;
-			}
 
 		for( c in root.childs )
 			init(c);
@@ -1548,9 +1541,45 @@ class BaseLibrary {
 		return keepJoints.get(j.name);
 	}
 
+	// Cluster transforms are inverse binds in mesh space. HMD evaluates
+	// joint transforms relative to the armature, which can have its own pose.
+	function getMeshToArmatureBind( mesh : FbxNode, armature : FbxNode ) : h3d.Matrix {
+		if( mesh.getId() == armature.getId() ) {
+			return h3d.Matrix.I();
+		}
+		for( pose in root.getAll('Objects.Pose') ) {
+			if( pose.getType() != 'BindPose' ) {
+				continue;
+			}
+			var meshBind = null;
+			var armatureBind = null;
+			for( node in pose.getAll('PoseNode') ) {
+				var id = node.get('Node').props[0].toInt();
+				if( id == mesh.getId() ) {
+					meshBind = h3d.Matrix.L(node.get('Matrix').getFloats());
+				} else if( id == armature.getId() ) {
+					armatureBind = h3d.Matrix.L(node.get('Matrix').getFloats());
+				}
+			}
+			if( meshBind != null && armatureBind != null ) {
+				armatureBind.invert();
+				if( armatureBind._44 == 0 ) {
+					throw '${fileName} : Invalid bind matrix for ${armature.getName()}';
+				}
+				meshBind.multiply(meshBind, armatureBind);
+				if( leftHand ) {
+					DefaultMatrixes.rightHandToLeft(meshBind);
+				}
+				return meshBind;
+			}
+		}
+		// Without a shared pose, retain the authored joint transforms.
+		return null;
+	}
+
 	function createSkin( hskins : Map<Int,h3d.anim.Skin>, hgeom : Map<Int,{
 		function vertexCount():Int; function setSkin(s:h3d.anim.Skin):Void;
-	}>, rootJoints : Array<h3d.anim.Skin.Joint> ) {
+	}>, rootJoints : Array<h3d.anim.Skin.Joint>, meshToArmatureBind : h3d.Matrix ) {
 		var allJoints = [];
 		function collectJoints(j:h3d.anim.Skin.Joint) {
 			// collect subs first (allow easy removal of terminal unskinned joints)
@@ -1612,8 +1641,34 @@ class BaseLibrary {
 		if( skin == null )
 			throw "No joint is skinned ("+[for( j in iterJoints ) j.name].join(",")+")";
 		allJoints.reverse();
-		for( i in 0...allJoints.length )
-			allJoints[i].index = i;
+		// Joints are ordered parent-first. The skin root transform is applied
+		// separately at runtime, so keep these matrices in skin space.
+		var bindMatrices : Array<h3d.Matrix> = [];
+		for( i in 0...allJoints.length ) {
+			var j = allJoints[i];
+			var parentBind = j.parent == null ? null : bindMatrices[j.parent.index];
+			var bind = new h3d.Matrix();
+			if( j.transPos != null && meshToArmatureBind != null ) {
+				bind.initInverse(j.transPos);
+				if( bind._44 == 0 ) {
+					throw '${fileName} : Invalid inverse bind matrix for ${j.name}';
+				}
+				bind.multiply(bind, meshToArmatureBind);
+				if( parentBind == null ) {
+					j.defMat.load(bind);
+				} else {
+					var invParentBind = new h3d.Matrix();
+					invParentBind.initInverse(parentBind);
+					j.defMat.multiply(bind, invParentBind);
+				}
+			} else if( parentBind == null ) {
+				bind.load(j.defMat);
+			} else {
+				bind.multiply(j.defMat, parentBind);
+			}
+			j.index = i;
+			bindMatrices.push(bind);
+		}
 		skin.setJoints(allJoints, rootJoints);
 		skin.initWeights();
 		return skin;
@@ -1633,72 +1688,6 @@ class BaseLibrary {
 		var transPos = h3d.Matrix.L(subDef.get("Transform").getFloats());
 		if( leftHand ) DefaultMatrixes.rightHandToLeft(transPos);
 		d.transPos = transPos;
-
-		/*
-			This code was meant to reconstruct the default matrix,
-			not based on the first animation frame but based on the
-			model bind pose.
-
-			It seems works correctly although in Maya it does not seem
-			possible to reconstruct exactly the bind pose rotation
-			(have to set it to null manualy)
-
-			However it is a bit complex and potentially error prone.
-			It also gives slighly different results in terms of translation
-			(between reconstructed bind pose and first animation frame)
-			that forces some extra position data in animation because of the
-			small delta.
-
-			I prefer to disable for now, it could still be useful if having
-			some animations with a constant translation that is only
-			set on first animation frame - this will be removed from animation data
-			instead of kept for overriding bind pose.
-		*/
-
-		/*
-		var m = new h3d.Matrix();
-		var parent = getParent(model, "Model", true);
-		m.identity();
-		while( parent != null ) {
-			var mp = getDefaultMatrixes(parent);
-			if( mp.transPos != null ) {
-				var inv = new h3d.Matrix();
-				inv.initInverse(mp.transPos);
-				m.multiply(m, inv);
-				break;
-			}
-			if( isMaya ) break;
-			m.multiply(m, mp.toMatrix(leftHand));
-			parent = getParent(parent, "Model", true);
-		}
-		m.multiply(m, transPos);
-		m.invert();
-
-		// we have  d.toMatrix(leftHand) == m  (in skin position only)
-		// revert m to feed default matrix
-		if( leftHand ) DefaultMatrixes.rightHandToLeft(m); // undo LH/RH transform
-
-		var trans = m.getPosition().toPoint();
-		var tlen = trans.length();
-		var dist = d.trans == null ? tlen : d.trans.sub(trans).length();
-		if( dist > 1e-2 )
-			d.trans = tlen < 1e-3 ? null : trans;
-
-		var q = new h3d.Quat();
-		q.initRotateMatrix(m);
-
-		var rot = q.toEuler().toPoint();
-		if( hxd.Math.abs(rot.x) < 1e-4 ) rot.x = 0;
-		if( hxd.Math.abs(rot.y) < 1e-4 ) rot.y = 0;
-		if( hxd.Math.abs(rot.z) < 1e-4 ) rot.z = 0;
-
-		var rlen = rot.length();
-		var dist = d.rotate == null ? rlen : d.rotate.sub(rot).length();
-		if( dist > 1e-3 )
-			d.rotate = rlen < 1e-3 ? null : rot;
-		if( isMaya )
-			d.rotate = null;
-		*/
 	}
 
 	function getDefaultMatrixes( model : FbxNode ) {
